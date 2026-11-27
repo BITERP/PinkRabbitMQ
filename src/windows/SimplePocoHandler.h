@@ -1,7 +1,9 @@
 #ifndef SRC_SIMPLEPOCOHANDLER_H_
 #define SRC_SIMPLEPOCOHANDLER_H_
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <amqpcpp.h>
 #include "RabbitMQClient.h"
 
@@ -13,12 +15,12 @@ public:
     static constexpr size_t BUFFER_SIZE = 8 * 1024 * 1024; //8Mb
     static constexpr size_t TEMP_BUFFER_SIZE = 1 * 1024 * 1024; //1Mb
 
-    SimplePocoHandler(const std::string& host, uint16_t port, bool ssl);
+    SimplePocoHandler(const std::string& host, uint16_t port, bool ssl, std::mutex& protocolMutex);
     virtual ~SimplePocoHandler();
 
     void setConnection(AMQP::Connection* connection);
  	void loopRead();
- 	inline void stopLoop() {stop=true;}
+    void stopLoop();
 	static void loopThread(SimplePocoHandler* clazz);
 	void loopIteration();
     inline const std::string& getError(){ return error;}
@@ -45,7 +47,8 @@ private:
 
     std::shared_ptr<SimplePocoHandlerImpl> m_impl;
     std::string error;
-    volatile bool stop;
+    std::mutex& protocolMutex;
+    std::atomic<bool> stop;
     bool closed;
 
 };

@@ -40,13 +40,18 @@ void RabbitMQClient::connectImpl(Biterp::CallContext& ctx) {
 
 	AMQP::Address address(host, port, AMQP::Login(user, pwd), vhost, ssl);
 
+	if (connection) {
+		connection->stop();
+		connection.reset();
+	}
 	clear();
-	connection.reset(new Connection(address, timeout));
+	connection = std::make_unique<Connection>(address, timeout);
 	try {
 		connection->connect();
 	}
-	catch (std::exception&) {
-		connection.reset(nullptr);
+	catch (...) {
+		connection->stop();
+		connection.reset();
 		throw;
 	}
 }
@@ -267,17 +272,17 @@ void RabbitMQClient::basicConsumeImpl(Biterp::CallContext& ctx) {
 	std::string propsJson = ctx.stringParamUtf8();
 
 	AMQP::Table args = headersFromJson(propsJson, true);
-	std::string result;
+	auto result = std::make_shared<std::string>();
 	{
 		AMQP::Channel* channel = connection->readChannel();
 		channel->setQos(selectSize);
 		channel->consume(queue, consumerId, (noconfirm ? AMQP::noack : 0) | (exclusive ? AMQP::exclusive : 0), args)
-			.onSuccess([this, &result, channel](const std::string& tag)
+			.onSuccess([this, result, channel](const std::string& tag)
 				{
-					result = tag;
 					LOGI("Consumer created " + tag);
 					{
 						std::lock_guard<std::mutex> lock(_mutex);
+						*result = tag;
 						consumers.push_back(tag);
 						consumerError.clear();
 						consumeChannel = channel;
@@ -315,26 +320,27 @@ void RabbitMQClient::basicConsumeImpl(Biterp::CallContext& ctx) {
 					std::lock_guard<std::mutex> lock(_mutex);
 					consumers.erase(std::remove_if(consumers.begin(), consumers.end(), [&consumer](std::string& s){return s == consumer;}));
 				})
-			.onError([this, &result](const char* message)
+			.onError([this, result](const char* message)
 				{
 					std::lock_guard<std::mutex> lock(_mutex);
 					consumerError = message;
 					LOGE("Consumer error: " + consumerError);
-					if (result.empty()){
+					if (result->empty()){
 						connection->loopbreak(consumerError);
 					}
 				});
 	}
 	connection->loop();
-	ctx.setStringResult(u16Converter.from_bytes(result));
+	ctx.setStringResult(u16Converter.from_bytes(*result));
 }
 
 
 void RabbitMQClient::basicConsumeMessageImpl(Biterp::CallContext& ctx) {
 	checkConnection();
+	auto* channel = connection->readChannel();
 	{
 		std::lock_guard<std::mutex> lock(_mutex);
-		if (connection->readChannel() != consumeChannel){
+		if (channel != consumeChannel){
 			consumers.clear();
 		}
 		if (consumers.empty()) {

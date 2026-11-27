@@ -108,8 +108,8 @@ struct SimplePocoHandlerImpl
 	std::vector<char> tmpBuff;
 	Poco::Timespan pollTimeout;
 };
-SimplePocoHandler::SimplePocoHandler(const std::string& host, uint16_t port, bool ssl) :
-	m_impl(new SimplePocoHandlerImpl(ssl, host)), stop(false), closed(true)
+SimplePocoHandler::SimplePocoHandler(const std::string& host, uint16_t port, bool ssl, std::mutex& protocolMutex) :
+	m_impl(new SimplePocoHandlerImpl(ssl, host)), protocolMutex(protocolMutex), stop(false), closed(true)
 {
 	const Poco::Net::SocketAddress address(host, port);
 	m_impl->socket->connect(address);
@@ -134,6 +134,13 @@ void SimplePocoHandler::loopThread(SimplePocoHandler* obj)
 	obj->loopRead();
 }
 
+void SimplePocoHandler::stopLoop()
+{
+	stop = true;
+	// Unblock pending receives, sends and the lazy TLS handshake before joining.
+	::shutdown(m_impl->socket->impl()->sockfd(), SD_BOTH);
+}
+
 void SimplePocoHandler::loopRead()
 {
 	while (!stop)
@@ -143,11 +150,17 @@ void SimplePocoHandler::loopRead()
 			loopIteration();
 		}
 		catch (const Poco::Net::ConnectionResetException& exc) {
-			Biterp::Logging::error(exc.displayText());
-			m_impl->connection->close();
+			if (!stop) {
+				std::lock_guard<std::mutex> lock(protocolMutex);
+				m_impl->connection->fail(exc.displayText().c_str());
+				stop = true;
+			}
 		}
 		catch (const Poco::Exception& exc)
 		{
+			if (stop) {
+				break;
+			}
 			std::string err = typeid(exc).name() + std::string(": ") + exc.displayText() + std::string(". ") + exc.what();
 			Biterp::Logging::error(err);
 			std::cerr << err << std::endl;
@@ -158,16 +171,25 @@ void SimplePocoHandler::loopRead()
 void SimplePocoHandler::loopIteration() {
 
 	if (m_impl->socket->poll(m_impl->pollTimeout, 1)) {
-		int avail = m_impl->connection->expected();
+		int avail;
+		{
+			std::lock_guard<std::mutex> lock(protocolMutex);
+			avail = m_impl->connection->expected();
+		}
 		if (!avail) { avail = 4; }
-		while (avail > 0)
+		while (avail > 0 && !stop)
 		{
 			if (m_impl->tmpBuff.size() < avail)
 			{
 				m_impl->tmpBuff.resize(avail, 0);
 			}
 			int received = m_impl->socket->receiveBytes(&m_impl->tmpBuff[0], avail);
-			if (received < 0) {
+			if (received <= 0) {
+				if (received == 0 && !stop) {
+					std::lock_guard<std::mutex> lock(protocolMutex);
+					m_impl->connection->fail("RabbitMQ socket closed");
+					stop = true;
+				}
 				break;
 			}
 			m_impl->inputBuffer.write(m_impl->tmpBuff.data(), received);
@@ -175,6 +197,9 @@ void SimplePocoHandler::loopIteration() {
 		}
 	}
 
+	if (stop) {
+		return;
+	}
 	if (m_impl->socket->available() < 0)
 	{
 		std::cerr << "SOME socket error!!!" << std::endl;
@@ -182,6 +207,7 @@ void SimplePocoHandler::loopIteration() {
 
 	if (m_impl->connection && m_impl->inputBuffer.available())
 	{
+		std::lock_guard<std::mutex> lock(protocolMutex);
 		size_t count = m_impl->connection->parse(m_impl->inputBuffer.data(),
 			m_impl->inputBuffer.available());
 
@@ -205,7 +231,9 @@ void SimplePocoHandler::SimplePocoHandler::close()
 void SimplePocoHandler::onData(
 	AMQP::Connection* connection, const char* data, size_t size)
 {
-	m_impl->connection = connection;
+	if (stop) {
+		return;
+	}
 	size_t written = m_impl->outBuffer.write(data, size);
 	while (written != size)
 	{
@@ -222,6 +250,7 @@ void SimplePocoHandler::onReady(AMQP::Connection* connection)
 void SimplePocoHandler::onError(
 	AMQP::Connection* connection, const char* message)
 {
+	closed = true;
 	error = message;
 	Biterp::Logging::error("AMQP error: " + error);
 }

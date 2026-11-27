@@ -1,8 +1,9 @@
 #include "ConnectionImpl.h"
+#include "ChannelOpening.h"
 
-ConnectionImpl::ConnectionImpl(const AMQP::Address& address) :
-	handler(address.hostname(), address.port(), address.secure()),
-	trChannel(nullptr)
+ConnectionImpl::ConnectionImpl(const AMQP::Address& address, std::chrono::seconds channelTimeout) :
+	handler(address.hostname(), address.port(), address.secure(), protocolMutex),
+	channelTimeout(channelTimeout)
 {
 	connection.reset(new AMQP::Connection(&handler, address.login(), address.vhost()));
 	handler.setConnection(connection.get());
@@ -10,81 +11,65 @@ ConnectionImpl::ConnectionImpl(const AMQP::Address& address) :
 }
 
 ConnectionImpl::~ConnectionImpl() {
-	closeChannel(trChannel);
-	closeChannel(rcChannel);
+	stop();
+}
+
+void ConnectionImpl::stop() {
+	if (!thread.joinable()) {
+		return;
+	}
 	handler.stopLoop();
 	thread.join();
-	connection.reset(nullptr);
+	rcChannel.reset();
+	trChannel.reset();
+	connection.reset();
 }
 
-void ConnectionImpl::openChannel(std::unique_ptr<AMQP::Channel>& channel) {
-	if (channel) {
-		closeChannel(channel);
-	}
-	if (!connection->usable() || handler.isClosed()) {
+AMQP::Channel* ConnectionImpl::getChannel(std::unique_ptr<AMQP::Channel>& channel) {
+	std::unique_lock<std::mutex> lock(protocolMutex);
+	if (!connection || !connection->usable() || handler.isClosed()) {
 		throw Biterp::Error("Connection lost " + handler.getError());
 	}
-	std::mutex m;
-	std::condition_variable cv;
-	bool ready = false;
-	channel.reset(new AMQP::Channel(connection.get()));
-	channel->onReady([&]() {
-		std::unique_lock<std::mutex> lock(m);
-		ready = true;
-		cv.notify_all();
-		});
-	channel->onError([&](const char* message) {
-		closeChannel(channel, std::string(message));
-		std::unique_lock<std::mutex> lock(m);
-		ready = true;
-		cv.notify_all();
-		});
-	std::unique_lock<std::mutex> lock(m);
-	cv.wait(lock, [&] { return ready; });
-	if (!channel) {
-		throw Biterp::Error("Channel not opened");
-	}
-	channel->onError([&](const char* message){closeChannel(channel, std::string(message));});
-}
-
-void ConnectionImpl::closeChannel(std::unique_ptr<AMQP::Channel>& channel, std::string reason) {
-	if (!reason.empty()){
-		Biterp::Logging::error("Channel closed with reason: " + reason);
-	}
 	if (channel && channel->usable()) {
-		channel->close();
+		return channel.get();
 	}
-	channel.reset(nullptr);
+
+	channel = std::make_unique<AMQP::Channel>(connection.get());
+	ChannelOpening opening(*channel);
+	lock.unlock();
+	try {
+		opening.wait(channelTimeout);
+	} catch (...) {
+		stop();
+		throw;
+	}
+	return channel.get();
 }
 
 
 void ConnectionImpl::connect() {
-	const uint16_t timeout = 15000;
-	std::chrono::milliseconds timeoutMs{ timeout };
-	auto end = std::chrono::system_clock::now() + timeoutMs;
-	while (connection->waiting() && (end - std::chrono::system_clock::now()).count() > 0) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	}
-	if (!connection->ready()) {
-		if (!handler.getError().empty()){
-			throw Biterp::Error(handler.getError());
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+	for (;;) {
+		{
+			std::lock_guard<std::mutex> lock(protocolMutex);
+			if (connection->ready()) {
+				return;
+			}
+			if (!connection->waiting() || std::chrono::steady_clock::now() >= deadline) {
+				const auto& error = handler.getError();
+				throw Biterp::Error(error.empty() ? "Connection timeout." : error);
+			}
 		}
-		throw Biterp::Error("Connection timeout.");
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
 }
 
 
 AMQP::Channel* ConnectionImpl::channel() {
-	if (!trChannel || !trChannel->usable()) {
-		openChannel(trChannel);
-	}
-	return trChannel.get();
+	return getChannel(trChannel);
 }
 
 
 AMQP::Channel* ConnectionImpl::readChannel() {
-	if (!rcChannel || !rcChannel->usable()) {
-		openChannel(rcChannel);
-	}
-	return rcChannel.get();
+	return getChannel(rcChannel);
 }

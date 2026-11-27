@@ -26,8 +26,9 @@ public:
 	RabbitMQClient() : Biterp::Component("RabbitMQClient"), priority(0), consumeChannel(nullptr) {};
 
 	virtual ~RabbitMQClient() {
-		clear();
-		connection.reset(nullptr);
+		if (connection) {
+			connection->stop();
+		}
 	};
 
 	inline bool connect(tVariant* paParams, const long lSizeArray) {
