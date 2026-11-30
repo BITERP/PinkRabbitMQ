@@ -17,7 +17,7 @@
 
 
 Connection::Connection(const AMQP::Address& address, int timeout): timeout(timeout), broken(false) {
-	pimpl = new ConnectionImpl(address);
+	pimpl = new ConnectionImpl(address, std::chrono::seconds(timeout));
 }
 
 Connection::~Connection() {
@@ -27,6 +27,10 @@ Connection::~Connection() {
 
 void Connection::connect() {
 	pimpl->connect();
+}
+
+void Connection::stop() {
+	pimpl->stop();
 }
 
 AMQP::Channel* Connection::channel() {
@@ -41,8 +45,8 @@ AMQP::Channel* Connection::readChannel() {
 void Connection::loop() {
 	std::unique_lock<std::mutex> lock(_mutex);
 	if (!cvBroken.wait_for(lock, std::chrono::seconds(timeout), [&] { return broken; })) {
-		broken = false;
-		//channel()->close();
+		lock.unlock();
+		stop();
 		throw Biterp::Error("AMQP server timeout error");
 	}
 	broken = false;

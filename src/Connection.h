@@ -12,6 +12,7 @@ public:
 	Connection(const AMQP::Address& address, int timeout);
 	virtual ~Connection();
 	void connect();
+	void stop();
 	AMQP::Channel* channel();
 	AMQP::Channel* readChannel();
 	void loop();
